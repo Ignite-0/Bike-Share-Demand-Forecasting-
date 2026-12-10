@@ -2,6 +2,8 @@
 
     python -m src.models.predict 2026-10-15 2026-11-07   # forecasts with archived-forecast weather (first)
     python -m src.decision.backtest
+    python -m src.decision.backtest score 2026-11-07 2026-12-01 reports/alerts_nov [forecasts.parquet]
+        # frozen levels, no tuning; origins whose 3 h window lacks forecasts are dropped
 
 Origins: whole UTC hours with a snapshot within 5 min (not right after a feed gap). For each renting station:
 actual empty = num_bikes_available = 0 in some snapshot in (t0, t0 + 3 h]; actual full = num_docks_available = 0.
@@ -100,5 +102,83 @@ def main() -> None:
     print("tuned levels:", best)
 
 
+def prf_ci(alert, actual, day, n_boot: int = 4000, seed: int = 0) -> dict:
+    """prf() plus 95% intervals for precision and recall, resampling whole local days."""
+    g = pd.DataFrame({"tp": alert & actual, "a": alert, "s": actual}).astype(int).groupby(np.asarray(day)).sum()
+    idx = np.random.default_rng(seed).integers(0, len(g), (n_boot, len(g)))
+    tp, al, st = (g[c].to_numpy()[idx].sum(1) for c in ("tp", "a", "s"))
+    p, r = tp / np.maximum(al, 1), tp / np.maximum(st, 1)
+    return {**prf(alert, actual), "precision_lo": np.quantile(p, 0.025), "precision_hi": np.quantile(p, 0.975),
+            "recall_lo": np.quantile(r, 0.025), "recall_hi": np.quantile(r, 0.975)}
+
+
+def profile_forecasts(t0: pd.Timestamp, t1: pd.Timestamp) -> pd.DataFrame:
+    """The published profile (recent_profile -> profile -> 0) as a forecast frame for assess(); P90 = mean."""
+    from src.models.data import FEATURES
+    from src.models.evaluate import baseline
+
+    f = duckdb.sql(f"""SELECT station_id, ts_utc, pu_recent_profile, pu_profile, dr_recent_profile, dr_profile
+                       FROM {FEATURES} WHERE ts_utc >= '{t0}' AND ts_utc < '{t1}'""").df()
+    f["station_id"], f["ts_utc"] = f["station_id"].astype(str), f["ts_utc"].dt.tz_convert("UTC")
+    for t, target in (("pu", "pickups"), ("dr", "dropoffs")):
+        f[f"{t}_mean"] = f[f"{t}_p90"] = baseline(f, target, "published")
+    return f[["station_id", "ts_utc", "pu_mean", "pu_p90", "dr_mean", "dr_p90"]]
+
+
+def score(start: str, end: str, out: str, forecasts: str = FORECASTS) -> None:
+    """Score alerts at the FROZEN levels (models/alert_thresholds.json) on origins in [start, end) local, per
+    docs/EVALUATION_PROTOCOL.md. Adds the profile projection (stock projected with the published profile), its
+    level tuned by F1 on the same Oct 15-25 origins as the others. Writes <out>.csv and <out>_pr_curves.csv."""
+    tz = "America/New_York"
+    t0, t1 = (pd.Timestamp(x, tz=tz).tz_convert("UTC") for x in (start, end))
+    p = pairs()
+    p["t0"] = p["t0"].dt.tz_convert("UTC")
+    tune = p[(p.t0 + pd.Timedelta(hours=LOOKAHEAD_H) <= HOLDOUT) & (p.t0 >= "2026-10-15")].reset_index(drop=True)
+    p = p[(p.t0 >= t0) & (p.t0 < t1)].reset_index(drop=True)
+    fc = pd.read_parquet(forecasts)
+    fc["ts_utc"] = pd.to_datetime(fc["ts_utc"], utc=True)
+    hours = set(fc.ts_utc.unique())  # issued logs cover only some hours: keep origins whose whole window has forecasts
+    ok = np.logical_and.reduce([(p.t0 + pd.Timedelta(hours=h)).isin(hours) for h in range(LOOKAHEAD_H)])
+    print(f"origins with forecasts for the whole window: {p.t0[ok].nunique()} of {p.t0.nunique()}")
+    p = p[ok].reset_index(drop=True)
+    with open(P90_SUM) as f:
+        corr = json.load(f)
+    with open(THRESHOLDS) as f:
+        th = json.load(f)
+    lv = {**th["levels"], **th["persistence"]}
+    prof_fc = profile_forecasts(tune.t0.min(), p.t0.max() + pd.Timedelta(hours=LOOKAHEAD_H))
+    sc = risk_scores(assess(p, fc, corr))
+    prof, prof_tune = (risk_scores(assess(x, prof_fc, corr)) for x in (p, tune))
+    day = p["t0"].dt.tz_convert(tz).dt.date
+    print(f"{len(p):,} pairs, {p.t0.nunique()} origins, {day.nunique()} days; tune {len(tune):,} pairs")
+
+    rows, curves = [], []
+    for kind in ("empty", "full"):
+        actual = p[f"actual_{kind}"]
+        f1 = [prf(prof_tune[kind] <= x, tune[f"actual_{kind}"])["f1"] for x in GRID]
+        lv[f"{kind}_profile"] = float(GRID[int(np.argmax(f1))])
+        onset = sc[f"{kind}_persistence"] > DEFAULT_LEVELS[kind]
+        scores = {"point": sc[kind], "cautious": sc[f"{kind}_cautious"], "current stock": sc[f"{kind}_persistence"],
+                  "profile projection": prof[kind]}
+        levels = {"point": lv[kind], "cautious": lv[f"{kind}_cautious"],
+                  "current stock": lv[f"{kind}_persistence"], "profile projection": lv[f"{kind}_profile"]}
+        for method, s in scores.items():
+            for subset, m in (("all", np.ones(len(p), bool)), ("onset", onset)):
+                rows.append({"kind": kind, "method": method, "level": levels[method], "subset": subset,
+                             **prf_ci(s[m] <= levels[method], actual[m], day[m])})
+                curves += [{"kind": kind, "method": method, "subset": subset, "level": x,
+                            **prf(s[m] <= x, actual[m])} for x in GRID]
+    res = pd.DataFrame(rows)
+    res.to_csv(f"{out}.csv", index=False, float_format="%.4f")
+    pd.DataFrame(curves).to_csv(f"{out}_pr_curves.csv", index=False, float_format="%.4f")
+    with pd.option_context("display.width", 200):
+        print(res.to_string(index=False, float_format="%.3f"))
+
+
 if __name__ == "__main__":
-    main()
+    import sys
+
+    if sys.argv[1:2] == ["score"]:  # score START END OUT [FORECASTS] (local dates, END exclusive)
+        score(*sys.argv[2:])
+    else:
+        main()

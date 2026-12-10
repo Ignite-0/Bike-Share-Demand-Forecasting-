@@ -64,7 +64,7 @@ def main(start: str, end: str, api: str = "archive", out: Path | None = None) ->
 if __name__ == "__main__":
     p = argparse.ArgumentParser()
     p.add_argument("--start", default="2025-10-01")
-    p.add_argument("--end", default="2026-11-01")
+    p.add_argument("--end", default="2026-12-01")
     p.add_argument("--api", default="archive", choices=list(APIS))
     a = p.parse_args()
     main(a.start, a.end, a.api)
