@@ -56,3 +56,15 @@ def test_snapshot_drops_non_renting(tmp_path):
                   "num_docks_available": 5, "is_renting": [1, 0], "is_installed": 1}).to_parquet(tmp_path / "s.parquet")
     snap = snapshot(ts, str(tmp_path / "s.parquet").replace("\\", "/"))
     assert len(snap) == 1 and snap["slots"].item() == 8 and np.isfinite(snap["lat"]).all()
+
+
+def test_prf_ci_matches_prf_and_brackets_it():
+    from src.decision.backtest import prf, prf_ci
+
+    rng = np.random.default_rng(0)
+    actual = pd.Series(rng.random(600) < 0.3)
+    alert = actual ^ pd.Series(rng.random(600) < 0.2)  # ~80% agreement
+    day = np.repeat(np.arange(20), 30)
+    r, ref = prf_ci(alert, actual, day), prf(alert, actual)
+    assert r["precision"] == ref["precision"] and r["recall"] == ref["recall"]
+    assert r["precision_lo"] < r["precision"] < r["precision_hi"] and r["recall_lo"] < r["recall"] < r["recall_hi"]

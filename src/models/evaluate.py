@@ -6,8 +6,8 @@ Usage:
         # step 6: breakdowns, worst station-days and monthly error for a saved run -> reports/errors/
     python -m src.models.evaluate --blend pickups_A+sid_tweedie1.2_lightgbm_cpu_tuned   # hour-weighted blend
     python -m src.models.evaluate --intervals pickups   # step 9: P10-P90 coverage vs a Poisson interval
-    python -m src.models.evaluate --live data/processed/forecasts_oct15_28.parquet
-        # cached serving forecasts vs actuals on the live split (Oct on) -> reports/october_results.csv
+    python -m src.models.evaluate --live data/processed/forecasts_oct15_28.parquet [reports/october_results.csv]
+        # cached serving forecasts vs actuals on the live split (Oct on) -> the given csv
 """
 import csv
 import json
@@ -318,8 +318,8 @@ if __name__ == "__main__":
     if len(sys.argv) == 3 and sys.argv[1] == "--intervals":
         interval_report(sys.argv[2])
         sys.exit()
-    if len(sys.argv) == 3 and sys.argv[1] == "--live":
-        live_report(sys.argv[2])
+    if len(sys.argv) in (3, 4) and sys.argv[1] == "--live":  # --live FORECASTS [OUT]
+        live_report(*sys.argv[2:])
         sys.exit()
 
     for target in PREFIX:
